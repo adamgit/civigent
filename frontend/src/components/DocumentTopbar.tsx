@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { folderHref } from "../app/docs-location";
 import type { CrdtConnectionState } from "../services/crdt-provider";
-import { resolveTransportStatus, TRANSPORT_STATUS_META } from "../services/section-save-state";
+import { resolveTransportStatus, transportStatusLabel, TRANSPORT_STATUS_META } from "../services/section-save-state";
+import type { EditDeliveryStatus } from "../services/edit-delivery-status";
 import { DocumentActions, type DocumentAction } from "./DocumentActions";
 import { PublishRequirementsHover } from "./PublishRequirementsHover";
 import { FolderPath, type PublishTriggerDecision } from "../types/shared";
@@ -49,6 +50,7 @@ interface DocumentTopbarProps {
    *  publish). Surfaced as an explicit `error` rung that must not collapse into
    *  the pending / saved / up-to-date labels. `null` when clean. */
   backendError: string | null;
+  editDelivery: EditDeliveryStatus;
   /** Live honest publish-status projection for the document, driving the pill hover. */
   publishDecision?: PublishTriggerDecision | null;
 }
@@ -112,6 +114,7 @@ export function DocumentTopbar({
   hasInboundActivity,
   hadLocalEdits,
   backendError,
+  editDelivery,
   publishDecision = null,
 }: DocumentTopbarProps) {
   // The topbar shows a single coarse transport/save status derived from the live
@@ -128,8 +131,9 @@ export function DocumentTopbar({
     hasInboundActivity,
     hadLocalEdits,
     backendError,
+    editDelivery,
   );
-  const meta = TRANSPORT_STATUS_META[status];
+  const meta = { ...TRANSPORT_STATUS_META[status], label: transportStatusLabel(status, editDelivery) };
   const [menuOpen, setMenuOpen] = useState(false);
   const [statusHoverOpen, setStatusHoverOpen] = useState(false);
   const otherStates = useMemo(

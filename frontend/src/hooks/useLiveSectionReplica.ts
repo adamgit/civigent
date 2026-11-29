@@ -4,6 +4,12 @@ import { Awareness } from "y-protocols/awareness";
 import { ObserverCrdtProvider } from "../services/observer-crdt-provider";
 import { CrdtTransport } from "../services/crdt-transport";
 import {
+  NO_UNCONFIRMED_EDITS,
+  type EditDeliveryStatus,
+  type UnconfirmedEditsAbandonReason,
+} from "../services/edit-delivery-status";
+import { headingPathToLabel } from "../pages/document-page-utils";
+import {
   createLiveSectionReplica,
   type LiveBootstrapInput,
   type LiveSectionReplica,
@@ -39,6 +45,24 @@ export interface UseLiveSectionReplicaParams {
   caretFrameHooks?: CaretFrameHooks;
 }
 
+export interface UnconfirmedEditsLostNotice {
+  count: number;
+  sectionLabels: string[];
+  reason: UnconfirmedEditsAbandonReason;
+}
+
+const RESENT_EDITS_CONFIRMED_NOTICE_MS = 6000;
+
+function sameEditDelivery(a: EditDeliveryStatus, b: EditDeliveryStatus): boolean {
+  return a.allReceived === b.allReceived
+    && a.unconfirmedCount === b.unconfirmedCount
+    && a.waitingForServerMs === b.waitingForServerMs
+    && a.serverSilentMs === b.serverSilentMs
+    && a.resendingCount === b.resendingCount
+    && a.stalled === b.stalled
+    && a.pendingFragmentKeys.join("\n") === b.pendingFragmentKeys.join("\n");
+}
+
 export interface LiveSectionReplicaView {
   bound: boolean;
   replica: LiveSectionReplica | null;
@@ -47,6 +71,11 @@ export interface LiveSectionReplicaView {
   clientInstanceId: string;
   publishPaused: boolean;
   allReceived: boolean;
+  editDelivery: EditDeliveryStatus;
+  unconfirmedEditsLost: UnconfirmedEditsLostNotice | null;
+  dismissUnconfirmedEditsLost: () => void;
+  resentEditsConfirmedCount: number | null;
+  reconnectEditorNow: () => void;
   transportError: string | null;
   awareness: Awareness | null;
   replicaGeneration: number;
@@ -97,7 +126,11 @@ export function useLiveSectionReplica(params: UseLiveSectionReplicaParams): Live
   const pipelineDocPathRef = useRef<DocPath | null>(null);
   const sessionRef = useRef<LiveDocumentSession>(initialSession());
   const pendingPlacementRef = useRef<{ section: SectionId; placement: Placement } | null>(null);
-  const allReceivedRef = useRef(true);
+  const editDeliveryRef = useRef<EditDeliveryStatus>(NO_UNCONFIRMED_EDITS);
+  const unconfirmedEditsLostRef = useRef<UnconfirmedEditsLostNotice | null>(null);
+  const resentEditsConfirmedCountRef = useRef<number | null>(null);
+  const resentEditsConfirmedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retiredTopologyRef = useRef<readonly LiveSectionRef[]>([]);
   const transportErrorRef = useRef<string | null>(null);
   const [, forceRender] = useReducer((c: number) => c + 1, 0);
 
@@ -121,7 +154,7 @@ export function useLiveSectionReplica(params: UseLiveSectionReplicaParams): Live
     connectionRef.current = null;
     if (conn.kind === "observer") conn.provider.destroy();
     else conn.transport.destroy();
-    allReceivedRef.current = true;
+    editDeliveryRef.current = NO_UNCONFIRMED_EDITS;
   }, []);
 
   const retireReplica = useCallback(() => {
@@ -129,6 +162,7 @@ export function useLiveSectionReplica(params: UseLiveSectionReplicaParams): Live
     if (!replica) return;
     unsubscribeReplicaRef.current?.();
     unsubscribeReplicaRef.current = null;
+    retiredTopologyRef.current = replica.getTopology();
     pendingDestroyRef.current.push(replica);
     docRef.current = null;
     awarenessRef.current = null;
@@ -290,10 +324,44 @@ export function useLiveSectionReplica(params: UseLiveSectionReplicaParams): Live
         transportErrorRef.current = reason;
         forceRender();
       },
-      onReceiptChange: ({ allReceived }) => {
+      onReceiptChange: (delivery) => {
         if (!isCurrent()) return;
-        if (allReceivedRef.current === allReceived) return;
-        allReceivedRef.current = allReceived;
+        if (sameEditDelivery(editDeliveryRef.current, delivery)) return;
+        editDeliveryRef.current = delivery;
+        const session = sessionRef.current;
+        if (session.kind === "editing" && transport.state === "connected") {
+          const phase = delivery.stalled ? "stalled" : "live";
+          const current = session.pipe.phase;
+          if (current !== phase && (current === "live" || current === "stalled")) {
+            dispatchRef.current({ type: "pipeChanged", pipe: { phase } });
+            return;
+          }
+        }
+        forceRender();
+      },
+      onUnconfirmedEditsAbandoned: ({ count, fragmentKeys, reason }) => {
+        const knownSections = [...retiredTopologyRef.current, ...(replicaRef.current?.getTopology() ?? [])];
+        const labels = new Set<string>(unconfirmedEditsLostRef.current?.sectionLabels ?? []);
+        for (const fragmentKey of fragmentKeys) {
+          const section = knownSections.find((ref) => SectionId.text(ref.id) === fragmentKey);
+          labels.add(section ? headingPathToLabel([...section.headingPath]) : fragmentKey);
+        }
+        unconfirmedEditsLostRef.current = {
+          count: (unconfirmedEditsLostRef.current?.count ?? 0) + count,
+          sectionLabels: [...labels],
+          reason,
+        };
+        forceRender();
+      },
+      onResentEditsConfirmed: (count) => {
+        if (!isCurrent()) return;
+        if (resentEditsConfirmedTimerRef.current !== null) clearTimeout(resentEditsConfirmedTimerRef.current);
+        resentEditsConfirmedCountRef.current = count;
+        resentEditsConfirmedTimerRef.current = setTimeout(() => {
+          resentEditsConfirmedTimerRef.current = null;
+          resentEditsConfirmedCountRef.current = null;
+          forceRender();
+        }, RESENT_EDITS_CONFIRMED_NOTICE_MS);
         forceRender();
       },
       onSessionReinit: (reason) => {
@@ -463,6 +531,7 @@ export function useLiveSectionReplica(params: UseLiveSectionReplicaParams): Live
       pendingPlacementRef.current = null;
       pipelineDocPathRef.current = docPath;
       transportErrorRef.current = null;
+      unconfirmedEditsLostRef.current = null;
       startObserver(docPath);
       forceRender();
     }
@@ -525,6 +594,21 @@ export function useLiveSectionReplica(params: UseLiveSectionReplicaParams): Live
     dispatch({ type: "stopEditing" });
   }, [dispatch]);
 
+  const dismissUnconfirmedEditsLost = useCallback(() => {
+    if (unconfirmedEditsLostRef.current === null) return;
+    unconfirmedEditsLostRef.current = null;
+    forceRender();
+  }, []);
+
+  const reconnectEditorNow = useCallback(() => {
+    const current = connectionRef.current;
+    if (current?.kind === "editor") current.transport.reconnectNow();
+  }, []);
+
+  useEffect(() => () => {
+    if (resentEditsConfirmedTimerRef.current !== null) clearTimeout(resentEditsConfirmedTimerRef.current);
+  }, []);
+
   const replica = replicaRef.current;
   renderedReplicaRef.current = replica;
   const bound = replica?.isCurrentlyLiveAuthority ?? false;
@@ -549,7 +633,12 @@ export function useLiveSectionReplica(params: UseLiveSectionReplicaParams): Live
     session,
     clientInstanceId: clientInstanceIdRef.current,
     publishPaused: session.paused,
-    allReceived: allReceivedRef.current,
+    allReceived: editDeliveryRef.current.allReceived,
+    editDelivery: editDeliveryRef.current,
+    unconfirmedEditsLost: unconfirmedEditsLostRef.current,
+    dismissUnconfirmedEditsLost,
+    resentEditsConfirmedCount: resentEditsConfirmedCountRef.current,
+    reconnectEditorNow,
     transportError: transportErrorRef.current,
     awareness: awarenessRef.current,
     replicaGeneration: generationRef.current,

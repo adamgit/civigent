@@ -10,6 +10,8 @@ export function footerLinkLabel(session: LiveDocumentSession): string {
       return "Reconnecting…";
     case "error":
       return "Offline";
+    case "stalled":
+      return "Connected — server not confirming edits";
   }
 }
 

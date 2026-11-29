@@ -12,6 +12,7 @@ import { rememberRecentDoc } from "../services/recent-docs";
 import { ProposalPanel } from "../components/ProposalPanel";
 import { DocumentTopbar, parentFolderRoute } from "../components/DocumentTopbar";
 import { DocumentConnectionBanner } from "../components/DocumentConnectionBanner";
+import { UnconfirmedEditsLostAlert } from "../components/UnconfirmedEditsLostAlert";
 import { DocumentLoadErrorView } from "../components/DocumentLoadErrorView";
 import { DocumentCanvas } from "../components/DocumentCanvas";
 import type { SectionArrowExit } from "../components/sectionEdge";
@@ -121,6 +122,8 @@ function topbarConnectionState(pipe: EditPipe): CrdtConnectionState {
       return "reconnecting";
     case "error":
       return "error";
+    case "stalled":
+      return "connected";
   }
 }
 
@@ -573,7 +576,11 @@ export function DocumentPage({ docPath, toolbarAccessory }: DocumentPageProps) {
     [liveReplica, coldPendingByFragmentKey],
   );
 
-  const crdtBanner = connectionBannerInfo(liveReplica.session);
+  const crdtBanner = connectionBannerInfo(
+    liveReplica.session,
+    liveReplica.editDelivery,
+    liveReplica.resentEditsConfirmedCount,
+  );
   const focusedHeadingPath = effectiveFocusedIndex !== null && renderSections[effectiveFocusedIndex]
     ? [...renderSections[effectiveFocusedIndex].headingPath]
     : null;
@@ -788,6 +795,7 @@ export function DocumentPage({ docPath, toolbarAccessory }: DocumentPageProps) {
     saveStatus.hasInboundActivity,
     saveStatus.hadLocalEdits,
     saveStatus.backendError,
+    liveReplica.editDelivery,
   );
   const documentActivity = useDocumentActivity(transportStatus);
 
@@ -1037,6 +1045,7 @@ export function DocumentPage({ docPath, toolbarAccessory }: DocumentPageProps) {
           hasInboundActivity={saveStatus.hasInboundActivity}
           hadLocalEdits={saveStatus.hadLocalEdits}
           backendError={saveStatus.backendError}
+          editDelivery={liveReplica.editDelivery}
           publishDecision={publishDecision}
         />
   );
@@ -1060,7 +1069,7 @@ export function DocumentPage({ docPath, toolbarAccessory }: DocumentPageProps) {
       <header className="doc-narrow-sticky">
       <div className="relative">
         {documentTopbar}
-        <DocumentConnectionBanner banner={crdtBanner} />
+        <DocumentConnectionBanner banner={crdtBanner} onReconnect={liveReplica.reconnectEditorNow} />
       </div>
 
       <button
@@ -1168,7 +1177,7 @@ export function DocumentPage({ docPath, toolbarAccessory }: DocumentPageProps) {
       ) : (
       <div className="relative shrink-0">
         {documentTopbar}
-        <DocumentConnectionBanner banner={crdtBanner} />
+        <DocumentConnectionBanner banner={crdtBanner} onReconnect={liveReplica.reconnectEditorNow} />
       </div>
       )}
 
@@ -1334,6 +1343,12 @@ export function DocumentPage({ docPath, toolbarAccessory }: DocumentPageProps) {
                 <pre className="text-xs text-status-red mb-2 whitespace-pre-wrap break-words font-mono" role="alert">
                   {editAccessError}
                 </pre>
+              ) : null}
+              {liveReplica.unconfirmedEditsLost ? (
+                <UnconfirmedEditsLostAlert
+                  notice={liveReplica.unconfirmedEditsLost}
+                  onDismiss={liveReplica.dismissUnconfirmedEditsLost}
+                />
               ) : null}
               {liveReplica.transportError ? (
                 <pre className="text-xs text-status-red mb-2 whitespace-pre-wrap break-words font-mono" role="alert">

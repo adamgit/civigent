@@ -31,6 +31,7 @@
  */
 
 import type { CrdtConnectionState } from "./crdt-provider";
+import type { EditDeliveryStatus } from "./edit-delivery-status";
 
 export type DocTransportStatus =
   | "idle"             // not editing, or clean with no local edits this session — nothing to report
@@ -38,6 +39,8 @@ export type DocTransportStatus =
   | "upToDate"         // inbound update landed / others' pending only — current, but NOT your save
   | "savedToProposal"  // YOUR edits durably reached the `inprogress` proposal, not yet published
   | "syncing"          // YOUR local edits still in flight to the server (not yet acknowledged)
+  | "unconfirmed"      // YOUR local edits have gone unacknowledged for seconds on an open connection
+  | "resending"        // after a reconnect, YOUR unacknowledged edits are being sent again
   | "saving"           // a commit (publish pause) is actively running for YOUR edits
   | "updating"         // a commit (publish pause) is running, but not for your edits (server applying an update)
   | "connecting"       // initial connect / sync in progress
@@ -61,6 +64,8 @@ export const TRANSPORT_STATUS_META: Record<DocTransportStatus, DocTransportStatu
   savedToProposal: { label: "Saved · Draft", dotClass: "bg-lime-500" },
   // True unsaved / in-flight: amber conveys "your work is still at risk here".
   syncing:         { label: "Syncing…",                            dotClass: `bg-amber-400 ${PULSE}` },
+  unconfirmed:     { label: "Edits not confirmed by server",       dotClass: `bg-red-500 ${PULSE}` },
+  resending:       { label: "Resending edits…",                    dotClass: `bg-amber-400 ${PULSE}` },
   saving:          { label: "Saving…",                             dotClass: `bg-blue-400 ${PULSE}` },
   updating:        { label: "Updating…",                           dotClass: `bg-blue-400 ${PULSE}` },
   connecting:      { label: "Connecting…",                         dotClass: `bg-amber-400 ${PULSE}` },
@@ -108,11 +113,14 @@ export function resolveTransportStatus(
   hasInboundActivity: boolean,
   hadLocalEdits: boolean,
   backendError: string | null,
+  editDelivery: EditDeliveryStatus,
 ): DocTransportStatus {
   if (!isEditing) return "idle";
   if (connectionState === "error" || connectionState === "disconnected") return "offline";
   if (connectionState === "reconnecting") return "reconnecting";
   if (connectionState === "connecting") return "connecting";
+  if (editDelivery.waitingForServerMs > 0) return "unconfirmed";
+  if (editDelivery.resendingCount > 0) return "resending";
   // A durable server failure must not be masked by pending / saved / up-to-date.
   if (backendError !== null) return "error";
   const hasLocalEdits = !allReceived || hasLocalUncommittedEdits;
@@ -121,4 +129,19 @@ export function resolveTransportStatus(
   if (hasLocalUncommittedEdits) return "savedToProposal";
   if (hasInboundActivity) return "upToDate";
   return hadLocalEdits ? "saved" : "idle";
+}
+
+function editCount(count: number): string {
+  return count === 1 ? "1 edit" : `${count} edits`;
+}
+
+export function transportStatusLabel(status: DocTransportStatus, editDelivery: EditDeliveryStatus): string {
+  switch (status) {
+    case "unconfirmed":
+      return `${editCount(editDelivery.unconfirmedCount)} not confirmed by server — ${Math.floor(editDelivery.waitingForServerMs / 1000)}s`;
+    case "resending":
+      return `Resending ${editCount(editDelivery.resendingCount)}…`;
+    default:
+      return TRANSPORT_STATUS_META[status].label;
+  }
 }

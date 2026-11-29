@@ -9,7 +9,7 @@ export interface ViewPipe {
 }
 
 export interface EditPipe {
-  phase: ViewPipe["phase"] | "error";
+  phase: ViewPipe["phase"] | "error" | "stalled";
 }
 
 export type LiveDocumentSession =
@@ -69,7 +69,16 @@ export type SessionCommand =
 const CONNECTING: ViewPipe = { phase: "connecting" };
 
 function viewPipeFromEditPipe(pipe: EditPipe): ViewPipe {
-  return pipe.phase === "error" ? { phase: "reconnecting" } : { phase: pipe.phase };
+  switch (pipe.phase) {
+    case "error":
+      return { phase: "reconnecting" };
+    case "stalled":
+      return { phase: "live" };
+    case "connecting":
+    case "live":
+    case "reconnecting":
+      return { phase: pipe.phase };
+  }
 }
 
 export function reduceSession(prev: LiveDocumentSession, cmd: SessionCommand): LiveDocumentSession {
@@ -103,8 +112,8 @@ export function reduceSession(prev: LiveDocumentSession, cmd: SessionCommand): L
       return nonEditing(prev, CONNECTING, prev.paused);
     case "pipeChanged":
       if (prev.kind === "editing") return editing(prev.section, cmd.pipe, prev.paused);
-      if (cmd.pipe.phase === "error") {
-        throw new Error(`reduceSession: a ${prev.kind} session cannot receive pipe phase "error" (prev: ${JSON.stringify(prev)})`);
+      if (cmd.pipe.phase === "error" || cmd.pipe.phase === "stalled") {
+        throw new Error(`reduceSession: a ${prev.kind} session cannot receive pipe phase "${cmd.pipe.phase}" (prev: ${JSON.stringify(prev)})`);
       }
       return nonEditing(prev, { phase: cmd.pipe.phase }, prev.paused);
     case "pauseChanged":

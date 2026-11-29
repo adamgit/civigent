@@ -6,6 +6,7 @@ import { DocumentCanvas } from "../components/DocumentCanvas";
 import DocumentDiagnostics from "../components/DocumentDiagnostics";
 import { DocumentHistory } from "../components/DocumentHistory";
 import { DocumentTopbar } from "../components/DocumentTopbar";
+import { NO_UNCONFIRMED_EDITS } from "../services/edit-delivery-status";
 import { SectionHoverProvider } from "../contexts/SectionHoverContext";
 import { useDocLayoutMode } from "../hooks/useDocLayoutMode";
 import {
@@ -149,6 +150,7 @@ export function AgentDocumentPage({ docPath, toolbarAccessory }: AgentDocumentPa
             publishPaused={false}
             isEditing={false}
             allReceived={true}
+            editDelivery={NO_UNCONFIRMED_EDITS}
             hasLocalUncommittedEdits={false}
             hasInboundActivity={false}
             hadLocalEdits={false}
@@ -211,6 +213,7 @@ export function AgentDocumentPage({ docPath, toolbarAccessory }: AgentDocumentPa
             publishPaused={false}
             isEditing={false}
             allReceived={true}
+            editDelivery={NO_UNCONFIRMED_EDITS}
             hasLocalUncommittedEdits={false}
             hasInboundActivity={false}
             hadLocalEdits={false}

@@ -28,6 +28,13 @@ import { encodeDocPathForWs } from "../utils/path-encoding";
 import { randomUuid } from "../utils/random-uuid";
 import { recallDocSessionId } from "./doc-session-memory";
 import {
+  EDIT_DELIVERY_STALLED_AFTER_MS,
+  UNCONFIRMED_EDITS_VISIBLE_AFTER_MS,
+  type AbandonedUnconfirmedEdits,
+  type EditDeliveryStatus,
+  type UnconfirmedEditsAbandonReason,
+} from "./edit-delivery-status";
+import {
   ensurePageWsLifecycleInstalled,
   isPageWsSuspended,
   subscribePageWsWake,
@@ -58,6 +65,18 @@ export type CrdtConnectionState =
   | "reconnecting"
   | "error";
 
+const EDIT_DELIVERY_TICK_MS = 1000;
+const EDIT_DELIVERY_TIMER_GAP_MEANS_PAGE_SLEPT_MS = 5000;
+
+interface UnconfirmedUpdate {
+  seq: number;
+  update: Uint8Array;
+  fragmentKeys: string[];
+  queuedAtMs: number;
+  indexOnThisSocket: number | null;
+  transmissions: number;
+}
+
 /**
  * Callback the editor registry sets so the provider can drive the publish
  * pause quiescence barrier. The provider calls `freeze()` on
@@ -85,7 +104,9 @@ export interface CrdtProviderEvents {
    *  local edit has been acknowledged by the server; `pendingFragmentKeys` lists
    *  sections whose latest local edit is not yet acknowledged. Fired on each
    *  local update (sent), each `MSG_UPDATE_ACK` (received), and on (re)connect. */
-  onReceiptChange?: (summary: { allReceived: boolean; pendingFragmentKeys: string[] }) => void;
+  onReceiptChange?: (summary: EditDeliveryStatus) => void;
+  onUnconfirmedEditsAbandoned?: (abandoned: AbandonedUnconfirmedEdits) => void;
+  onResentEditsConfirmed?: (count: number) => void;
   /** Fired when the server closes this socket with code 4022 (document replaced).
    *  The provider does NOT reconnect: its Y.Doc holds the replaced session's
    *  history, so the consumer must replace the whole live pipeline (fresh
@@ -144,9 +165,16 @@ export class CrdtProvider {
   /** Set by a 4026 close. The document is gone; every reconnect route is dead. */
   private documentDeleted = false;
   private bootstrapApplied = false;
-  private sentUpdateCount = 0;
-  private ackedUpdateCount = 0;
-  private lastSentSeqByFragment = new Map<string, number>();
+  private unconfirmedUpdates: UnconfirmedUpdate[] = [];
+  private nextUpdateSeq = 1;
+  private updatesSentOnThisSocket = 0;
+  private resendThroughSeq = 0;
+  private resendBatchSize = 0;
+  private deliveryClockStartMs = 0;
+  private lastInboundFrameMs = 0;
+  private lastDeliveryTickMs = 0;
+  private deliveryTimer: ReturnType<typeof setInterval> | null = null;
+  private socketKeptOpenUntilReplacementJoins: WebSocket | null = null;
   private updateHandler: ((update: Uint8Array, origin: unknown) => void) | null = null;
   private awarenessUpdateHandler: ((changes: { added: number[]; updated: number[]; removed: number[] }, origin: unknown) => void) | null = null;
   private lastTouchedFragments = new Set<string>();
@@ -197,11 +225,19 @@ export class CrdtProvider {
     // Listen for local Y.Doc changes to broadcast.
     this.updateHandler = (update: Uint8Array, origin: unknown) => {
       if (origin === this || origin === LIVE_SECTION_SERVER_APPLY_ORIGIN) return;
-      this.sentUpdateCount += 1;
-      this.sendUpdate(update);
       const touched = [...this.lastTouchedFragments];
       this.lastTouchedFragments.clear();
-      for (const key of touched) this.lastSentSeqByFragment.set(key, this.sentUpdateCount);
+      this.unconfirmedUpdates.push({
+        seq: this.nextUpdateSeq,
+        update,
+        fragmentKeys: touched,
+        queuedAtMs: Date.now(),
+        indexOnThisSocket: null,
+        transmissions: 0,
+      });
+      this.nextUpdateSeq += 1;
+      this.transmitUnconfirmedUpdates();
+      this.startDeliveryTimer();
       this.emitReceiptChange();
       this.events.onLocalUpdate?.(touched);
     };
@@ -227,6 +263,7 @@ export class CrdtProvider {
   retarget(doc: Y.Doc, awareness: Awareness): void {
     if (this.destroyed) return;
     if (doc === this._doc && awareness === this._awareness) return;
+    if (doc !== this._doc) this.abandonUnconfirmedUpdates("sessionRestarted");
     this.detachDocListeners();
     this.detachAwarenessListener();
     this._doc = doc;
@@ -247,10 +284,37 @@ export class CrdtProvider {
     this.openWebSocket();
   }
 
+  reconnectNow(): void {
+    if (this.destroyed || this.documentDeleted) return;
+    this.clearReconnectTimer();
+    this.wakeReconnectPending = false;
+    this.closeSocketKeptOpenUntilReplacementJoins();
+    if (this.ws) {
+      this.ws.onopen = null;
+      this.ws.onmessage = null;
+      this.ws.onclose = null;
+      this.ws.onerror = null;
+      this.socketKeptOpenUntilReplacementJoins = this.ws;
+      this.ws = null;
+    }
+    this.bootstrapApplied = false;
+    this.reconnectAttempts = 0;
+    this.setState("reconnecting");
+    this.openWebSocket();
+  }
+
+  private closeSocketKeptOpenUntilReplacementJoins(): void {
+    const socket = this.socketKeptOpenUntilReplacementJoins;
+    if (!socket) return;
+    this.socketKeptOpenUntilReplacementJoins = null;
+    socket.close();
+  }
+
   /** Disconnect and stop reconnecting. */
   disconnect(): void {
     this.wakeReconnectPending = false;
     this.clearReconnectTimer();
+    this.closeSocketKeptOpenUntilReplacementJoins();
     if (this.ws) {
       this.ws.onclose = null;
       this.ws.close();
@@ -263,6 +327,8 @@ export class CrdtProvider {
   destroy(): void {
     this.destroyed = true;
     this.cancelPageWake();
+    this.abandonUnconfirmedUpdates("editingStopped");
+    this.stopDeliveryTimer();
     this.disconnect();
     this.barrier = null;
     this.detachDocListeners();
@@ -379,6 +445,7 @@ export class CrdtProvider {
     if (this._state === state) return;
     this._state = state;
     this.events.onStateChange?.(state);
+    this.emitReceiptChange();
   }
 
   private openWebSocket(): void {
@@ -395,12 +462,11 @@ export class CrdtProvider {
     this.ws.onopen = () => {
       // Reset bootstrap-applied state and pending notification on every new connection.
       this.bootstrapApplied = false;
-      // Receipt watermark resets per connection — the server's per-socket counter
-      // starts at 0 for this new socket. Post-reconnect edits re-sync via the sync
-      // protocol; the connection-state indicator covers the resync window.
-      this.sentUpdateCount = 0;
-      this.ackedUpdateCount = 0;
-      this.lastSentSeqByFragment.clear();
+      this.updatesSentOnThisSocket = 0;
+      for (const entry of this.unconfirmedUpdates) entry.indexOnThisSocket = null;
+      const openedAtMs = Date.now();
+      this.deliveryClockStartMs = openedAtMs;
+      this.lastInboundFrameMs = openedAtMs;
       this.emitReceiptChange();
       this.pendingDocumentReplacementNotice = null;
       this.reconnectAttempts = 0;
@@ -413,6 +479,7 @@ export class CrdtProvider {
     };
 
     this.ws.onmessage = (event: MessageEvent) => {
+      this.lastInboundFrameMs = Date.now();
       const data = new Uint8Array(event.data as ArrayBuffer);
       this.handleMessage(data);
     };
@@ -420,6 +487,7 @@ export class CrdtProvider {
     this.ws.onclose = (event: CloseEvent) => {
       this.ws = null;
       this.bootstrapApplied = false;
+      this.closeSocketKeptOpenUntilReplacementJoins();
 
       if (event.code === WS_CLOSE_DOCUMENT_REPLACED) {
         // Document replaced (restore) — do NOT reconnect this provider. Its
@@ -430,6 +498,7 @@ export class CrdtProvider {
         // fresh Y.Doc on this event.
         this.clearReconnectTimer();
         this.reconnectAttempts = 0;
+        this.abandonUnconfirmedUpdates("documentReplaced");
         this.events.onSessionReinit?.(event.reason);
         this.setState("disconnected");
         return;
@@ -444,6 +513,7 @@ export class CrdtProvider {
         this.wakeReconnectPending = false;
         this.clearReconnectTimer();
         this.reconnectAttempts = 0;
+        this.abandonUnconfirmedUpdates("documentDeleted");
         this.events.onDocumentDeleted?.();
         this.setState("disconnected");
         return;
@@ -455,6 +525,7 @@ export class CrdtProvider {
         // (Spec 05 §4 > Close codes.)
         this.clearReconnectTimer();
         this.reconnectAttempts = 0;
+        this.abandonUnconfirmedUpdates("adminRebuild");
         this.events.onForceRebuild?.();
         this.setState("disconnected");
         return;
@@ -470,6 +541,7 @@ export class CrdtProvider {
         // read/observer mode.
         this.clearReconnectTimer();
         this.reconnectAttempts = 0;
+        this.abandonUnconfirmedUpdates("takenOverByAnotherTab");
         this.events.onSuperseded?.();
         this.setState("disconnected");
         return;
@@ -546,10 +618,7 @@ export class CrdtProvider {
       case MSG_UPDATE_ACK: {
         if (payload.length >= 4) {
           const count = ((payload[0] << 24) | (payload[1] << 16) | (payload[2] << 8) | payload[3]) >>> 0;
-          if (count > this.ackedUpdateCount) {
-            this.ackedUpdateCount = count;
-            this.emitReceiptChange();
-          }
+          this.confirmUpdatesSentOnThisSocket(count);
         }
         break;
       }
@@ -592,6 +661,10 @@ export class CrdtProvider {
         if (this.destroyed) break;
         if (!this.bootstrapApplied) {
           this.bootstrapApplied = true;
+          this.closeSocketKeptOpenUntilReplacementJoins();
+          this.deliveryClockStartMs = Date.now();
+          this.transmitUnconfirmedUpdates();
+          this.emitReceiptChange();
           this.events.onBootstrapApplied?.();
         }
         if (this.pendingDocumentReplacementNotice) {
@@ -652,30 +725,119 @@ export class CrdtProvider {
   private handlePublishPauseEnd(): void {
     this.publishPaused = false;
     this.publishReadySent = false;
+    this.deliveryClockStartMs = Date.now();
     this.barrier?.unfreeze();
     this.events.onPublishPauseEnd?.();
   }
 
-  /** Recompute + emit the receipt-watermark summary (Guarantee A). */
+  private transmitUnconfirmedUpdates(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.bootstrapApplied) return;
+    const untransmitted = this.unconfirmedUpdates.filter((entry) => entry.indexOnThisSocket === null);
+    if (untransmitted.length === 0) return;
+    const sentOnAnEarlierSocket = untransmitted.filter((entry) => entry.transmissions > 0);
+    if (sentOnAnEarlierSocket.length > 0) {
+      this.sendRaw(MSG_YJS_UPDATE, Y.encodeStateAsUpdate(this._doc));
+      this.updatesSentOnThisSocket += 1;
+      for (const entry of untransmitted) {
+        entry.indexOnThisSocket = this.updatesSentOnThisSocket;
+        entry.transmissions += 1;
+      }
+      this.resendBatchSize = sentOnAnEarlierSocket.length;
+      this.resendThroughSeq = untransmitted[untransmitted.length - 1].seq;
+      return;
+    }
+    for (const entry of untransmitted) {
+      this.sendRaw(MSG_YJS_UPDATE, entry.update);
+      this.updatesSentOnThisSocket += 1;
+      entry.indexOnThisSocket = this.updatesSentOnThisSocket;
+      entry.transmissions += 1;
+    }
+  }
+
+  private confirmUpdatesSentOnThisSocket(serverReceivedCount: number): void {
+    const stillUnconfirmed = this.unconfirmedUpdates.filter(
+      (entry) => entry.indexOnThisSocket === null || entry.indexOnThisSocket > serverReceivedCount,
+    );
+    if (stillUnconfirmed.length === this.unconfirmedUpdates.length) return;
+    this.unconfirmedUpdates = stillUnconfirmed;
+    const resendStillUnconfirmed = stillUnconfirmed.some((entry) => entry.seq <= this.resendThroughSeq);
+    const resentAndNowConfirmed = this.resendBatchSize > 0 && !resendStillUnconfirmed ? this.resendBatchSize : 0;
+    if (resentAndNowConfirmed > 0) {
+      this.resendBatchSize = 0;
+      this.resendThroughSeq = 0;
+    }
+    if (stillUnconfirmed.length === 0) this.stopDeliveryTimer();
+    this.emitReceiptChange();
+    if (resentAndNowConfirmed > 0) this.events.onResentEditsConfirmed?.(resentAndNowConfirmed);
+  }
+
+  private abandonUnconfirmedUpdates(reason: UnconfirmedEditsAbandonReason): void {
+    if (this.unconfirmedUpdates.length === 0) return;
+    const count = this.unconfirmedUpdates.length;
+    const fragmentKeys = this.unconfirmedFragmentKeys();
+    this.unconfirmedUpdates = [];
+    this.resendBatchSize = 0;
+    this.resendThroughSeq = 0;
+    this.stopDeliveryTimer();
+    this.emitReceiptChange();
+    this.events.onUnconfirmedEditsAbandoned?.({ count, fragmentKeys, reason });
+  }
+
+  private unconfirmedFragmentKeys(): string[] {
+    const keys = new Set<string>();
+    for (const entry of this.unconfirmedUpdates) {
+      for (const key of entry.fragmentKeys) keys.add(key);
+    }
+    return [...keys];
+  }
+
+  private startDeliveryTimer(): void {
+    if (this.deliveryTimer !== null) return;
+    this.lastDeliveryTickMs = Date.now();
+    this.deliveryTimer = setInterval(() => this.onDeliveryTick(), EDIT_DELIVERY_TICK_MS);
+  }
+
+  private stopDeliveryTimer(): void {
+    if (this.deliveryTimer === null) return;
+    clearInterval(this.deliveryTimer);
+    this.deliveryTimer = null;
+  }
+
+  private onDeliveryTick(): void {
+    const now = Date.now();
+    const pageSleptSinceLastTick = now - this.lastDeliveryTickMs > EDIT_DELIVERY_TIMER_GAP_MEANS_PAGE_SLEPT_MS;
+    if (pageSleptSinceLastTick || isPageWsSuspended()) this.deliveryClockStartMs = now;
+    this.lastDeliveryTickMs = now;
+    this.emitReceiptChange();
+  }
+
+  private waitingForServerMs(now: number): number {
+    if (this.unconfirmedUpdates.length === 0) return 0;
+    if (this._state !== "connected" || this.publishPaused) return 0;
+    const waited = now - Math.max(this.unconfirmedUpdates[0].queuedAtMs, this.deliveryClockStartMs);
+    return waited >= UNCONFIRMED_EDITS_VISIBLE_AFTER_MS ? waited : 0;
+  }
+
   private emitReceiptChange(): void {
     if (!this.events.onReceiptChange) return;
-    const allReceived = this.ackedUpdateCount >= this.sentUpdateCount;
-    const pendingFragmentKeys: string[] = [];
-    if (!allReceived) {
-      for (const [key, seq] of this.lastSentSeqByFragment) {
-        if (seq > this.ackedUpdateCount) pendingFragmentKeys.push(key);
-      }
-    }
-    this.events.onReceiptChange({ allReceived, pendingFragmentKeys });
+    const now = Date.now();
+    const waitingForServerMs = this.waitingForServerMs(now);
+    this.events.onReceiptChange({
+      allReceived: this.unconfirmedUpdates.length === 0,
+      pendingFragmentKeys: this.unconfirmedFragmentKeys(),
+      unconfirmedCount: this.unconfirmedUpdates.length,
+      waitingForServerMs,
+      serverSilentMs: waitingForServerMs > 0 ? now - this.lastInboundFrameMs : 0,
+      resendingCount: this.unconfirmedUpdates.some((entry) => entry.seq <= this.resendThroughSeq)
+        ? this.resendBatchSize
+        : 0,
+      stalled: waitingForServerMs >= EDIT_DELIVERY_STALLED_AFTER_MS,
+    });
   }
 
   private sendSyncStep1(): void {
     const stateVector = Y.encodeStateVector(this.doc);
     this.sendRaw(MSG_SYNC_STEP_1, stateVector);
-  }
-
-  private sendUpdate(update: Uint8Array): void {
-    this.sendRaw(MSG_YJS_UPDATE, update);
   }
 
   private sendRaw(msgType: number, payload: Uint8Array): void {
@@ -714,6 +876,7 @@ export class CrdtProvider {
   }
 
   private onPageWake(): void {
+    this.deliveryClockStartMs = Date.now();
     if (this.destroyed || !this.wakeReconnectPending) return;
     this.wakeReconnectPending = false;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {

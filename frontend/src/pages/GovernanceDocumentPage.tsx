@@ -12,6 +12,7 @@ import { rememberRecentDoc } from "../services/recent-docs";
 import { ProposalPanel } from "../components/ProposalPanel";
 import { DocumentTopbar } from "../components/DocumentTopbar";
 import { DocumentConnectionBanner } from "../components/DocumentConnectionBanner";
+import { UnconfirmedEditsLostAlert } from "../components/UnconfirmedEditsLostAlert";
 import { useDocumentActivity } from "../hooks/useDocumentActivity";
 import { DocumentActivityIndicator } from "../components/DocumentActivityIndicator";
 import { DocumentLoadingSkeleton } from "../components/DocumentLoadingSkeleton";
@@ -107,6 +108,8 @@ function topbarConnectionState(pipe: EditPipe): CrdtConnectionState {
       return "reconnecting";
     case "error":
       return "error";
+    case "stalled":
+      return "connected";
   }
 }
 
@@ -544,7 +547,11 @@ export function GovernanceDocumentPage({ docPath, toolbarAccessory }: Governance
   const docTitle = getDocDisplayName(docPath);
   // Connection banner for every non-live transport phase — editor state while
   // editing, observer state while viewing (null when live / no banner needed).
-  const crdtBanner = connectionBannerInfo(liveReplica.session);
+  const crdtBanner = connectionBannerInfo(
+    liveReplica.session,
+    liveReplica.editDelivery,
+    liveReplica.resentEditsConfirmedCount,
+  );
 
   const currentUser = useCurrentUser();
 
@@ -664,6 +671,7 @@ export function GovernanceDocumentPage({ docPath, toolbarAccessory }: Governance
     saveStatus.hasInboundActivity,
     saveStatus.hadLocalEdits,
     saveStatus.backendError,
+    liveReplica.editDelivery,
   );
   // Presentation-only activity pill: "Saving… → Saved" (local) or
   // "Updating… → Up to date" (inbound) — "Saved" only once the model confirms.
@@ -911,12 +919,13 @@ export function GovernanceDocumentPage({ docPath, toolbarAccessory }: Governance
           hasInboundActivity={saveStatus.hasInboundActivity}
           hadLocalEdits={saveStatus.hadLocalEdits}
           backendError={saveStatus.backendError}
+          editDelivery={liveReplica.editDelivery}
           publishDecision={liveReplica.replica?.getPublishDecision() ?? null}
         />
 
         {/* Document-level connection banner overlays the content so transient
             connect phases don't shift the document layout. */}
-        <DocumentConnectionBanner banner={crdtBanner} />
+        <DocumentConnectionBanner banner={crdtBanner} onReconnect={liveReplica.reconnectEditorNow} />
       </div>
 
       {/* Version history panel — includes the grayed unpublished live-proposal
@@ -1021,6 +1030,12 @@ export function GovernanceDocumentPage({ docPath, toolbarAccessory }: Governance
               <pre className="text-xs text-status-red mb-2 whitespace-pre-wrap break-words font-mono" role="alert">
                 {editAccessError}
               </pre>
+            ) : null}
+            {liveReplica.unconfirmedEditsLost ? (
+              <UnconfirmedEditsLostAlert
+                notice={liveReplica.unconfirmedEditsLost}
+                onDismiss={liveReplica.dismissUnconfirmedEditsLost}
+              />
             ) : null}
             {liveReplica.transportError ? (
               <pre className="text-xs text-status-red mb-2 whitespace-pre-wrap break-words font-mono" role="alert">

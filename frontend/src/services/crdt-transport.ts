@@ -12,6 +12,7 @@ import {
   type CrdtConnectionState,
   type PublishPauseBarrier,
 } from "./crdt-provider";
+import type { AbandonedUnconfirmedEdits, EditDeliveryStatus } from "./edit-delivery-status";
 
 export interface CrdtTransportOptions {
   clientInstanceId?: ClientInstanceId;
@@ -25,7 +26,9 @@ export interface CrdtTransportOptions {
   /** Fired when a local Y.Doc update is produced. */
   onLocalUpdate?: (modifiedFragmentKeys: string[]) => void;
   /** Receipt watermark changed (Guarantee A). */
-  onReceiptChange?: (summary: { allReceived: boolean; pendingFragmentKeys: string[] }) => void;
+  onReceiptChange?: (summary: EditDeliveryStatus) => void;
+  onUnconfirmedEditsAbandoned?: (abandoned: AbandonedUnconfirmedEdits) => void;
+  onResentEditsConfirmed?: (count: number) => void;
   /** Called on document replacement (4022) with the server close reason
    *  (`document_replaced` | `stale_doc_session`). The provider does not
    *  reconnect; the consumer must replace the live pipeline in the mode the
@@ -89,6 +92,12 @@ export class CrdtTransport {
         onReceiptChange: (summary) => {
           this.opts.onReceiptChange?.(summary);
         },
+        onUnconfirmedEditsAbandoned: (abandoned) => {
+          this.opts.onUnconfirmedEditsAbandoned?.(abandoned);
+        },
+        onResentEditsConfirmed: (count) => {
+          this.opts.onResentEditsConfirmed?.(count);
+        },
         onSessionReinit: (reason) => {
           this.opts.onSessionReinit?.(reason);
         },
@@ -144,6 +153,10 @@ export class CrdtTransport {
 
   disconnect(): void {
     this.provider.disconnect();
+  }
+
+  reconnectNow(): void {
+    this.provider.reconnectNow();
   }
 
   destroy(): void {
