@@ -5,13 +5,15 @@ import { DocumentPage } from "../pages/DocumentPage";
 import { FolderPage } from "../pages/FolderPage";
 import { GovernanceDocumentPage } from "../pages/GovernanceDocumentPage";
 import { AgentDocumentPage } from "../pages/AgentDocumentPage";
+import { RawDocumentPage } from "../pages/RawDocumentPage";
+import { useCurrentUser } from "../contexts/CurrentUserContext";
 import type { GovernanceMode } from "../types/shared.js";
 import { DocsLocation } from "./docs-location";
 import { FolderPath } from "../types/shared";
 
-export type DocViewMode = "standard" | "governance" | "agent";
+export type DocViewMode = "standard" | "raw" | "governance" | "agent";
 
-export function ViewModeToggle({ viewMode, onChange }: { viewMode: DocViewMode; onChange: (mode: DocViewMode) => void }) {
+export function ViewModeToggle({ viewMode, onChange, showAdminRawMode }: { viewMode: DocViewMode; onChange: (mode: DocViewMode) => void; showAdminRawMode: boolean }) {
   // Compact segmented control sized for the 46px document topbar.
   return (
     <div
@@ -30,6 +32,19 @@ export function ViewModeToggle({ viewMode, onChange }: { viewMode: DocViewMode; 
       >
         Standard
       </button>
+      {showAdminRawMode ? (
+        <button
+          type="button"
+          onClick={() => onChange("raw")}
+          className={`px-1.5 py-[3px] rounded-sm transition-all ${
+            viewMode === "raw"
+              ? "bg-white text-text-primary shadow-sm font-medium"
+              : "text-text-muted hover:text-text-primary"
+          }`}
+        >
+          Raw
+        </button>
+      ) : null}
       <button
         type="button"
         onClick={() => onChange("governance")}
@@ -61,6 +76,7 @@ export function DocsRouteResolver() {
   const loc = useMemo(() => DocsLocation.fromPathname(location.pathname), [location.pathname]);
   const [viewMode, setViewMode] = useState<DocViewMode>("standard");
   const [governanceMode, setGovernanceMode] = useState<GovernanceMode>("available");
+  const isAdmin = useCurrentUser()?.is_admin === true;
 
   // Fetch governance_mode from admin config on mount
   useEffect(() => {
@@ -96,8 +112,18 @@ export function DocsRouteResolver() {
   }
 
   const toolbarAccessory: ReactNode = (
-    <ViewModeToggle viewMode={viewMode} onChange={setViewMode} />
+    <ViewModeToggle viewMode={viewMode} onChange={setViewMode} showAdminRawMode={isAdmin} />
   );
+
+  if (viewMode === "raw" && isAdmin) {
+    return (
+      <RawDocumentPage
+        key={docPath}
+        docPath={docPath}
+        toolbarAccessory={toolbarAccessory}
+      />
+    );
+  }
 
   if (viewMode === "governance") {
     return (

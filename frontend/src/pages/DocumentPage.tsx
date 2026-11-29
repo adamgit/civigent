@@ -161,6 +161,7 @@ export function DocumentPage({ docPath, toolbarAccessory }: DocumentPageProps) {
   const [showHistory, setShowHistory] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [showOverwrite, setShowOverwrite] = useState(false);
+  const [historyVersionSeedingOverwrite, setHistoryVersionSeedingOverwrite] = useState<{ sha: string; markdown: string } | null>(null);
   const [showShareDialog, setShowShareDialog] = useState(false);
   const [loadDurationMs, setLoadDurationMs] = useState<number | null>(null);
   const loadStartedAtRef = useRef<number | null>(null);
@@ -1205,6 +1206,7 @@ export function DocumentPage({ docPath, toolbarAccessory }: DocumentPageProps) {
             <DocumentHistory
               docPath={docPath}
               unpublishedRow={unpublishedHistoryRow}
+              onAdminEditThenRestore={currentUser?.is_admin ? setHistoryVersionSeedingOverwrite : undefined}
               onRestored={() => {
                 setShowHistory(false);
                 // Trigger a re-fetch of sections by re-navigating
@@ -1235,6 +1237,15 @@ export function DocumentPage({ docPath, toolbarAccessory }: DocumentPageProps) {
       {/* Overwrite from Markdown modal */}
       {currentUser?.is_admin && showOverwrite && (
         <AdminOverwriteMarkdownModal docPath={docPath} onClose={() => setShowOverwrite(false)} />
+      )}
+      {currentUser?.is_admin && historyVersionSeedingOverwrite && (
+        <AdminOverwriteMarkdownModal
+          key={historyVersionSeedingOverwrite.sha}
+          docPath={docPath}
+          seedMarkdown={historyVersionSeedingOverwrite.markdown}
+          seededFromHistoryVersionSha={historyVersionSeedingOverwrite.sha}
+          onClose={() => setHistoryVersionSeedingOverwrite(null)}
+        />
       )}
 
       {showShareDialog && (

@@ -138,6 +138,7 @@ export function GovernanceDocumentPage({ docPath, toolbarAccessory }: Governance
   const [showHistory, setShowHistory] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [showOverwrite, setShowOverwrite] = useState(false);
+  const [historyVersionSeedingOverwrite, setHistoryVersionSeedingOverwrite] = useState<{ sha: string; markdown: string } | null>(null);
   const [structureTree, setStructureTree] = useState<DocStructureNode[] | null>(null);
   const [showLoading, setShowLoading] = useState(false);
   const [loadDurationMs, setLoadDurationMs] = useState<number | null>(null);
@@ -945,6 +946,7 @@ export function GovernanceDocumentPage({ docPath, toolbarAccessory }: Governance
             <DocumentHistory
               docPath={docPath}
               unpublishedRow={unpublishedHistoryRow}
+              onAdminEditThenRestore={currentUser?.is_admin ? setHistoryVersionSeedingOverwrite : undefined}
               onRestored={() => {
                 setShowHistory(false);
                 void loadSections(docPath);
@@ -962,6 +964,15 @@ export function GovernanceDocumentPage({ docPath, toolbarAccessory }: Governance
       {/* Overwrite from Markdown modal */}
       {currentUser?.is_admin && showOverwrite && (
         <AdminOverwriteMarkdownModal docPath={docPath} onClose={() => setShowOverwrite(false)} />
+      )}
+      {currentUser?.is_admin && historyVersionSeedingOverwrite && (
+        <AdminOverwriteMarkdownModal
+          key={historyVersionSeedingOverwrite.sha}
+          docPath={docPath}
+          seedMarkdown={historyVersionSeedingOverwrite.markdown}
+          seededFromHistoryVersionSha={historyVersionSeedingOverwrite.sha}
+          onClose={() => setHistoryVersionSeedingOverwrite(null)}
+        />
       )}
 
       {/* Three-column governance layout scroll area */}

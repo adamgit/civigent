@@ -16,9 +16,10 @@ interface DocumentHistoryProps {
    * versions (FP16/FP17). `null`/absent renders no such row.
    */
   unpublishedRow?: UnpublishedHistoryRow | null;
+  onAdminEditThenRestore?: (version: { sha: string; markdown: string }) => void;
 }
 
-export function DocumentHistory({ docPath, onRestored, unpublishedRow = null }: DocumentHistoryProps) {
+export function DocumentHistory({ docPath, onRestored, unpublishedRow = null, onAdminEditThenRestore }: DocumentHistoryProps) {
   const [versions, setVersions] = useState<DocHistoryVersion[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -30,6 +31,7 @@ export function DocumentHistory({ docPath, onRestored, unpublishedRow = null }: 
   const [restoring, setRestoring] = useState<string | null>(null);
   const [confirmSha, setConfirmSha] = useState<string | null>(null);
   const [restoreResult, setRestoreResult] = useState<string | null>(null);
+  const [loadingEditThenRestoreSha, setLoadingEditThenRestoreSha] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -85,6 +87,22 @@ export function DocumentHistory({ docPath, onRestored, unpublishedRow = null }: 
       setRestoring(null);
     }
   }, [docPath, onRestored]);
+
+  const handleEditThenRestore = useCallback(async (sha: string) => {
+    if (!onAdminEditThenRestore) return;
+    setLoadingEditThenRestoreSha(sha);
+    setRestoreResult(null);
+    try {
+      const res = await apiClient.getDocHistoryPreview(docPath, sha);
+      onAdminEditThenRestore({ sha, markdown: res.content });
+    } catch (err) {
+      setRestoreResult(
+        `Edit then Restore failed to load version ${sha.slice(0, 8)}: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`,
+      );
+    } finally {
+      setLoadingEditThenRestoreSha(null);
+    }
+  }, [docPath, onAdminEditThenRestore]);
 
   if (loading) {
     return <div className="p-4 text-sm text-text-muted">Loading history...</div>;
@@ -181,6 +199,15 @@ export function DocumentHistory({ docPath, onRestored, unpublishedRow = null }: 
                   className="text-[11px] px-2 py-1 rounded bg-[#f5f2ed] hover:bg-[#ece8e1] text-text-primary disabled:opacity-50"
                 >
                   Restore
+                </button>
+              )}
+              {onAdminEditThenRestore && (
+                <button
+                  onClick={() => handleEditThenRestore(v.sha)}
+                  disabled={restoring !== null || loadingEditThenRestoreSha !== null}
+                  className="text-[11px] px-2 py-1 rounded bg-[#f5f2ed] hover:bg-[#ece8e1] text-text-primary disabled:opacity-50"
+                >
+                  {loadingEditThenRestoreSha === v.sha ? "Loading..." : "Edit then Restore"}
                 </button>
               )}
             </div>

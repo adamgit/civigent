@@ -5,10 +5,12 @@ import type { DocPath } from "../types/shared.js";
 interface AdminOverwriteMarkdownModalProps {
   docPath: DocPath;
   onClose: () => void;
+  seedMarkdown?: string;
+  seededFromHistoryVersionSha?: string;
 }
 
-export function AdminOverwriteMarkdownModal({ docPath, onClose }: AdminOverwriteMarkdownModalProps) {
-  const [markdown, setMarkdown] = useState("");
+export function AdminOverwriteMarkdownModal({ docPath, onClose, seedMarkdown, seededFromHistoryVersionSha }: AdminOverwriteMarkdownModalProps) {
+  const [markdown, setMarkdown] = useState(seedMarkdown ?? "");
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -42,7 +44,11 @@ export function AdminOverwriteMarkdownModal({ docPath, onClose }: AdminOverwrite
           &times;
         </button>
 
-        <h2 className="text-lg font-semibold mb-1">Admin: Overwrite from Markdown</h2>
+        <h2 className="text-lg font-semibold mb-1">
+          {seededFromHistoryVersionSha !== undefined
+            ? `Admin: Edit then Restore version ${seededFromHistoryVersionSha.slice(0, 8)}`
+            : "Admin: Overwrite from Markdown"}
+        </h2>
         <p className="text-xs text-gray-500 mb-3">
           This is an admin-only operation that replaces the entire document. The previous version is recoverable from git history.
         </p>
